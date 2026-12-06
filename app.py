@@ -437,7 +437,7 @@ class PostgresCompat:
             # psycopg2 cursor.executemany() still performs many server round trips.
             # execute_batch groups statements into far fewer network calls, which is
             # substantially faster for Supabase/remote PostgreSQL.
-            execute_batch(cur, text, rows, page_size=1000)
+            execute_batch(cur, text, rows, page_size=250)
         return _PgResult(cursor=cur)
 
 
@@ -3094,12 +3094,14 @@ def upsert_reconciliation(frame, source_file, record_upload=True):
         })
 
     with db() as c:
+        if isinstance(c, PostgresCompat):
+            c.execute("SET LOCAL statement_timeout = '300s'")
+
         c.execute(
             "DELETE FROM reconciliation_master WHERE portal=?",
             (portal_snapshot,)
         )
         c.executemany(master_sql, master_rows)
-
         # Fetch task state once instead of SELECT-per-order.
         task_rows = c.execute("""
             SELECT order_no,task_type,task_status,task_created_date
@@ -3165,7 +3167,11 @@ def upsert_reconciliation(frame, source_file, record_upload=True):
                 UPDATE pending_tasks
                 SET branch_code=?
                 WHERE portal=? AND order_no=? AND task_type=?
-            """, touch_rows)
+                  AND branch_code IS DISTINCT FROM ?
+            """, [
+                (branch, portal, order_no, task_type, branch)
+                for branch, portal, order_no, task_type in touch_rows
+            ])
 
         if audit_rows:
             c.executemany("""
