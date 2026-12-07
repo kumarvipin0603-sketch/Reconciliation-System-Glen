@@ -254,6 +254,14 @@ def get_remarks(row: pd.Series) -> str:
         and billed_amount - payment > AMOUNT_TOLERANCE):
         return "Short Payment Received"
 
+    # Positive settlement cannot close an order with outstanding billing.
+    # Net quantities include replacement shipments and operational returns.
+    # Preserve the refund/CN precedence above.
+    if payment_received and net_order > net_billed + QTY_TOLERANCE:
+        if not has_sale:
+            return "Billing Pending"
+        return "Partially Billed"
+
     # Reviewed replacement cases: where no CN is posted against the replacement
     # billing, a receipt of 50% or less still represents CN Pending.
     if (
