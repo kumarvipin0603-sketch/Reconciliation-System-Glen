@@ -154,6 +154,7 @@ TASK_KEYWORDS = [
     "Short Payment Received",
     "Short Payment Received",
     "Billing Pending",
+    "Partially Billed",
     "Payment Pending",
     "CN Pending",
     "MIR Pending",
@@ -5349,13 +5350,14 @@ def repair_payment_status_consistency():
         rows = c.execute("""
             SELECT portal,order_no,order_status,net_pay_received,invoice_qty,
                    refund,reimbursement,pending_remarks,payment_status,
-                   transaction_status,invoice_price,cn_price,cn_qty
+                   transaction_status,invoice_price,cn_price,cn_qty,
+                   order_qty,repl_quantity,courier_customer_return_qty
             FROM reconciliation_master
         """).fetchall()
 
         for (portal, order_no, order_status, received, invoice_qty, refund,
              reimbursement, remark, old_payment_status, old_transaction_status,
-             invoice_price, cn_price, cn_qty) in rows:
+             invoice_price, cn_price, cn_qty, order_qty, repl_quantity, return_qty) in rows:
             received_num = num(received)
             remark_txt = txt(remark)
             new_payment_status = payment_status_from_amount(received_num, remark_txt)
@@ -5396,6 +5398,21 @@ def repair_payment_status_consistency():
                 and abs(num(invoice_price)) - abs(num(cn_price)) - received_num > amazon_engine.AMOUNT_TOLERANCE
             ):
                 new_remark = "Short Payment Received"
+                new_transaction_status = new_remark
+                new_payment_status = payment_status_from_amount(received_num, new_remark)
+
+            # Reopen paid Amazon orders with incomplete net billing, without
+            # overriding refund/CN exceptions or fully credited invoices.
+            if (
+                txt(portal).casefold() == "amazon"
+                and new_remark.lower().startswith("reconciled")
+                and received_num > amazon_engine.AMOUNT_TOLERANCE
+                and abs(num(refund)) <= amazon_engine.AMOUNT_TOLERANCE
+                and not (num(invoice_qty) > 0.000001 and num(cn_qty) + 0.000001 >= num(invoice_qty))
+                and num(order_qty) + num(repl_quantity) - abs(num(return_qty))
+                    > num(invoice_qty) - abs(num(cn_qty)) + 0.000001
+            ):
+                new_remark = "Billing Pending" if num(invoice_qty) <= 0.000001 else "Partially Billed"
                 new_transaction_status = new_remark
                 new_payment_status = payment_status_from_amount(received_num, new_remark)
 
