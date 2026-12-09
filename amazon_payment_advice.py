@@ -104,18 +104,46 @@ def related_claims(reimbursements):
 
 
 def classify(value, detail=""):
-    typ, context = norm(value), norm(str(value) + " " + str(detail))
-    if "safet" in context:
+    typ = norm(value)
+    context = norm(text(value) + " " + text(detail))
+    if typ in ("safet", "safetclaim", "safetclaimreimbursement") or "safetclaim" in context:
         return "SAFE-T Claim"
-    if "reimburse" in context:
+    if "reimburse" in typ or (typ in ("adjustment", "adjust", "other") and "reimburse" in context):
         return "Reimbursement"
     if "adjust" in typ or "refundreversal" in typ:
         return "Adjustment"
     if typ in ("order", "orderpayment", "payment", "sale", "shipment", "ordercharge"):
         return "Order"
-    if typ in ("refund", "orderrefund", "return", "chargeback"):
+    if typ in ("refund", "orderrefund", "return", "chargeback", "refundpayment"):
         return "Refund"
     return "Other"
+
+
+def related_payment_events(payments):
+    """Reference only: never add Payments sheet amounts to transaction totals."""
+    index = defaultdict(list)
+    if payments is None or payments.empty:
+        return index
+    oid = col(payments, *ORDER)
+    typ = col(payments, *TYPE)
+    amt = col(payments, "total", "transaction total", "transaction amount",
+              "Rece Amount", "Payment Received", "amount")
+    status = col(payments, "Transaction Status")
+    detail = col(payments, "description", "reason", "transaction description")
+    if oid is None or typ is None:
+        return index
+    for _, r in payments.iterrows():
+        key = text(r[oid])
+        if not key:
+            continue
+        if status is not None and norm(text(r[status])) not in ("released", "settled", "completed"):
+            continue
+        kind = classify(r[typ], r[detail] if detail is not None else "")
+        if kind not in ("Adjustment", "SAFE-T Claim", "Reimbursement"):
+            continue
+        value = number(r[amt]) if amt is not None else None
+        index[key].append((kind, value))
+    return index
 
 
 ADDED = ["Advice Source Row", "Advice Transaction Category", "Advice Transaction Amount",
@@ -123,7 +151,7 @@ ADDED = ["Advice Source Row", "Advice Transaction Category", "Advice Transaction
          "Document Amount Breakdown", "Discrepancy / Remarks", "Needs Review"]
 
 
-def build_advice(transactions, sales, reimbursements=None, first_row=2):
+def build_advice(transactions, sales, reimbursements=None, first_row=2, payments=None):
     oid = col(transactions, *ORDER, required=True)
     typ = col(transactions, *TYPE, required=True)
     amt = col(transactions, *AMOUNT, required=True)
@@ -133,6 +161,7 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2):
     description = col(transactions, "description", "reason", "transaction description")
     docs = documents(sales)
     claims = related_claims(reimbursements if reimbursements is not None else pd.DataFrame())
+    events = related_payment_events(payments)
     # Preserve all source columns and do not overwrite original fields.
     source = transactions.copy()
     reserved = {norm(c) for c in ADDED}
@@ -199,7 +228,7 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2):
         else:
             remarks.append("Review: other transaction type: " + (text(r[typ]) or "missing"))
             review = True
-        if status is not None and norm(r[status]) not in ("", "released", "settled", "completed"):
+        if status is not None and norm(text(r[status])) not in ("", "released", "settled", "completed"):
             remarks.append("Transaction status: " + text(r[status]))
             review = True
         if key and key in claims:
@@ -207,6 +236,11 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2):
             amount = sum(v for v, _ in values)
             reasons = " | ".join(dict.fromkeys(reason for _, reason in values if reason))
             remarks.append(f"Related Reimbursement sheet (order-level reference, not additional receipt): {amount:,.2f}" + (f" ({reasons})" if reasons else ""))
+        if key and key in events:
+            for event in dict.fromkeys(event for event, _ in events[key]):
+                values = [v for e, v in events[key] if e == event]
+                reference = f"{sum(values):,.2f}" if all(v is not None for v in values) else "amount unavailable"
+                remarks.append(f"Related Payments sheet {event} (reference only): {reference}")
         if not remarks:
             remarks.append("ERP document matched")
         rows.append([first_row + int(idx), kind, value, inv_no, inv_amt, cn_no, cn_amt,
@@ -231,4 +265,6 @@ def load_advice(path, channel):
         sales = pd.read_excel(xl, sheet_name=names["sales"], dtype=object)
         reimbursement = (pd.read_excel(xl, sheet_name=names["reimbursement"], dtype=object)
                          if "reimbursement" in names else pd.DataFrame())
-        return build_advice(trans, sales, reimbursement, first)
+        payments = (pd.read_excel(xl, sheet_name=names["payments"], dtype=object)
+                    if "payments" in names else pd.DataFrame())
+        return build_advice(trans, sales, reimbursement, first, payments)
