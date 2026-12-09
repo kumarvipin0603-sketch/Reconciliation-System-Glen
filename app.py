@@ -24,6 +24,7 @@ from openpyxl import load_workbook
 from openpyxl.styles import Protection, PatternFill, Font
 
 import amazon_engine
+import amazon_payment_advice
 import flipkart_engine
 
 warnings.filterwarnings(
@@ -32,7 +33,7 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-APP_VERSION = "15.23-partial-refund-short-payment"
+APP_VERSION = "15.24-amazon-payment-advice"
 
 st.set_page_config(
     page_title="E-Commerce Reconciliation Control Tower",
@@ -5822,6 +5823,7 @@ workspace = st.radio(
         "E-Com Reconciliation Dashboard",
         "Management MIS",
         "Settlement Dashboard",
+        "Payment Advice",
         "Pending Task Dashboard",
         "All Branch Pending Task Update",
         "MIR 1600",
@@ -6402,6 +6404,92 @@ elif workspace == "Settlement Dashboard":
         file_name=f"Settlement_Process_Reconciliation_{date.today().isoformat()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True
+    )
+
+elif workspace == "Payment Advice":
+    st.subheader("Amazon Payment Advice")
+    channel = st.radio("Transaction type", ["Electronics", "COD"],
+                       horizontal=True, key="payment_advice_channel")
+    sheet_name = amazon_payment_advice.SHEETS[channel]
+    st.caption(f"Source: {sheet_name} | ERP document references from Sales. "
+               "Amounts from Amazon are signed transaction values. Invoice/CN values "
+               "are ERP references and must not be added across repeated transaction rows.")
+    if not has_saved_source("Amazon"):
+        st.info("Upload the complete Amazon workbook with both transaction sheets "
+                "using Run & Save Reconciliation on the main dashboard.")
+        st.stop()
+    try:
+        info = source_workbook_info("Amazon")
+        path = saved_source_path("Amazon")
+        if not path.exists():
+            raise ValueError("Saved Amazon source workbook is unavailable.")
+        if info:
+            st.caption(f"Latest saved source: {info[0]['filename']} | Uploaded: {info[0]['uploaded_at']}")
+
+        @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
+        def _cached_amazon_advice(source_path, version, selected_channel):
+            return amazon_payment_advice.load_advice(source_path, selected_channel)
+
+        # Hash (or local file timestamp) invalidates cached advice after new uploads.
+        version = info[0]["sha256"] if info else str(path.stat().st_mtime_ns)
+        with st.spinner("Reading transactions and matching ERP documents..."):
+            advice = _cached_amazon_advice(str(path), version, channel)
+    except Exception as exc:
+        st.error(f"Payment Advice cannot be generated: {exc}")
+        st.info("Check the latest Amazon workbook contains Electronics-Transactions, "
+                "Cod-Transactions and Sales with the correct column headers.")
+        st.stop()
+
+    if advice.empty:
+        st.info(f"No transaction rows found in {sheet_name}.")
+        st.stop()
+
+    f1, f2, f3 = st.columns([2, 2, 1])
+    search = f1.text_input("Search Order ID / Settlement ID / Invoice / CN",
+                           key="payment_advice_search").strip()
+    categories = sorted(advice["Advice Transaction Category"].unique().tolist())
+    types = f2.multiselect("Transaction category", categories, default=categories,
+                           key=f"payment_advice_types_{channel}")
+    only_review = f3.checkbox("Discrepancies only", key="payment_advice_review")
+    filtered = advice[advice["Advice Transaction Category"].isin(types)].copy()
+    if search:
+        # Search only relevant identifier columns; keep literal matching.
+        wanted = {amazon_payment_advice.norm(a) for a in
+                  (*amazon_payment_advice.ORDER, "settlement id", "settlement reference",
+                   "Invoice Number", "CN Number", "Document Amount Breakdown")}
+        identifiers = [c for c in filtered.columns if amazon_payment_advice.norm(c) in wanted]
+        mask = pd.Series(False, index=filtered.index)
+        for c in identifiers:
+            mask |= filtered[c].fillna("").astype(str).str.contains(search, case=False, regex=False)
+        filtered = filtered[mask]
+    if only_review:
+        filtered = filtered[filtered["Needs Review"]]
+
+    amount = pd.to_numeric(filtered["Advice Transaction Amount"], errors="coerce")
+    cat = filtered["Advice Transaction Category"]
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Transactions", f"{len(filtered):,}")
+    c2.metric("Order transactions", f"₹{amount[cat.eq('Order')].sum():,.2f}")
+    c3.metric("Refund transactions", f"₹{amount[cat.eq('Refund')].sum():,.2f}")
+    c4.metric("Claims / adjustments", f"₹{amount[cat.isin(['Reimbursement','Adjustment','SAFE-T Claim'])].sum():,.2f}")
+    c5.metric("Needs review", f"{int(filtered['Needs Review'].sum()):,}")
+
+    # Keep reference fields visible together, then retain every source column.
+    preferred = ["Advice Source Row"]
+    for a in (amazon_payment_advice.ORDER, ("date/time", "transaction date",
+              "transaction release date"), ("settlement id", "settlement reference")):
+        c = amazon_payment_advice.col(filtered, *a)
+        if c is not None and c not in preferred:
+            preferred.append(c)
+    preferred += [c for c in amazon_payment_advice.ADDED if c not in preferred]
+    visible = filtered[preferred + [c for c in filtered.columns if c not in preferred]]
+    st.dataframe(visible, use_container_width=True, hide_index=True)
+    st.download_button(
+        f"Download {channel} Payment Advice",
+        workbook_bytes(visible, main_name=sheet_name),
+        file_name=f"Amazon_{channel}_Payment_Advice_{date.today().isoformat()}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
     )
 
 elif workspace == "Pending Task Dashboard":
