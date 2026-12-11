@@ -55,9 +55,39 @@ class PaymentAdviceTests(unittest.TestCase):
         self.assertEqual(out.iloc[0]["Invoice Amount"], 3000)
         self.assertIn("INV-1", out.iloc[0]["Document Amount Breakdown"])
         self.assertIn("Multiple ERP documents", out.iloc[0]["Discrepancy / Remarks"])
-        self.assertIn("Related Reimbursement sheet", out.iloc[0]["Discrepancy / Remarks"])
-        self.assertIn("Related Payments sheet Adjustment", out.iloc[0]["Discrepancy / Remarks"])
+        self.assertIn("Related Reimbursement sheet", out.iloc[0]["Related Claims / Adjustments"])
+        self.assertIn("Related Payments sheet Adjustment", out.iloc[0]["Related Claims / Adjustments"])
         self.assertEqual(out.iloc[0]["Advice Transaction Amount"], 850)
+
+    def test_actual_headers_and_cross_channel_claim(self):
+        order_id = "404-1234567-1234567"
+        sales = pd.DataFrame([[order_id, "INV-9", 100, 118, "Sale"],
+                              [order_id, "CN-9", -100, -118, "Return"]],
+                             columns=["Po Number", "Invoice No", "Item Price", "Gross Amount", "Sale/Return"])
+        cols = ["Order ID", "Transaction type", "Total (INR)", "Product Details", "Sale Value"]
+        electronic = pd.DataFrame([[order_id, "Order Payment", 97, "Product", 117],
+                                   [order_id, "Refund", -101, "Product", -117]], columns=cols)
+        cod = pd.DataFrame([[order_id, "Other", 20, "SAFE-T Claim Id: test", 0],
+                            [order_id, "Inventory Reimbursement", 10, "FBA Inventory Reimbursement", 0],
+                            [order_id, "Fulfillment Fee Refund", 5, "Fulfillment Fee Refund", 0]], columns=cols)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.xlsx"
+            with pd.ExcelWriter(path, engine="openpyxl") as writer:
+                sales.to_excel(writer, sheet_name="Sales", index=False)
+                electronic.to_excel(writer, sheet_name="Electronics-Transactions", index=False)
+                cod.to_excel(writer, sheet_name="Cod-Transactions", index=False)
+            out = load_advice(path, "Electronics")
+            self.assertEqual(out.iloc[0]["Invoice Amount"], 118)
+            self.assertEqual(out.iloc[1]["CN Amount"], 118)
+            self.assertFalse(out["Needs Review"].any())
+            for remarks in out["Related Claims / Adjustments"]:
+                self.assertIn("SAFE-T Claim +20.00", remarks)
+                self.assertIn("Reimbursement +10.00", remarks)
+                self.assertIn("Fee Refund +5.00", remarks)
+            other = load_advice(path, "COD")
+            self.assertEqual(other["Advice Transaction Category"].tolist(),
+                             ["SAFE-T Claim", "Reimbursement", "Fee Refund"])
+            self.assertEqual(other["Advice Transaction Amount"].sum(), 35)
 
     def test_channels_and_header_preamble(self):
         with tempfile.TemporaryDirectory() as temp:
