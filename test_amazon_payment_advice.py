@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from amazon_payment_advice import build_advice, load_advice
+from amazon_payment_advice import (build_advice, load_advice, with_payment_documents,
+                                   payment_document_summary, DOCUMENT_GROUP, PENDING_DOCUMENT)
 
 
 class PaymentAdviceTests(unittest.TestCase):
@@ -88,6 +89,35 @@ class PaymentAdviceTests(unittest.TestCase):
             self.assertEqual(other["Advice Transaction Category"].tolist(),
                              ["SAFE-T Claim", "Reimbursement", "Fee Refund"])
             self.assertEqual(other["Advice Transaction Amount"].sum(), 35)
+
+    def test_payment_document_grouping(self):
+        order_id = "404-1234567-1234567"
+        sales = pd.DataFrame([[order_id, "INV-1", 118, "Sale"]],
+                             columns=["Po Number", "Invoice No", "Gross Amount", "Sale/Return"])
+        transactions = pd.DataFrame([
+            [order_id, "Order Payment", 100, "DOC/001", "Product"],
+            [order_id, "Refund", -20, "DOC/001", "Product"],
+            [order_id, "Other", 7, "DOC/002", "SAFE-T Claim Id"],
+            ["---", "Debt Adjustment", -5, None, ""],
+            ["---", "Unavailable balance", -3, "DOC/001", ""],
+        ], columns=["Order ID", "Transaction type", "Total (INR)", "Payment Document", "Product Details"])
+        out = with_payment_documents(build_advice(transactions, sales))
+        self.assertEqual(len(out), 5)
+        self.assertEqual(out.iloc[3][DOCUMENT_GROUP], "")
+        self.assertIn("Payment Document Pending", out.iloc[3]["Discrepancy / Remarks"])
+        self.assertTrue(out.iloc[3]["Needs Review"])
+        self.assertIn("DOC/002", out.iloc[0]["Related Claims / Adjustments"])
+        summary = payment_document_summary(out).set_index("Payment Document")
+        self.assertEqual(summary.loc["DOC/001", "Net Transaction Amount"], 77)
+        self.assertEqual(summary.loc["DOC/002", "SAFE-T Claims"], 7)
+        self.assertEqual(summary.loc[PENDING_DOCUMENT, "Net Transaction Amount"], -5)
+        self.assertEqual(summary["Net Transaction Amount"].sum(), 79)
+        self.assertEqual(summary["Transactions"].sum(), 5)
+        selected = out[out[DOCUMENT_GROUP].eq("DOC/001")]
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(payment_document_summary(selected).iloc[0]["Net Transaction Amount"], 77)
+        with self.assertRaisesRegex(ValueError, "Payment Document column is missing"):
+            with_payment_documents(out.drop(columns=["Payment Document"]))
 
     def test_channels_and_header_preamble(self):
         with tempfile.TemporaryDirectory() as temp:
