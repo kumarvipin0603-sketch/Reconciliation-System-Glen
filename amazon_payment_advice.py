@@ -128,7 +128,7 @@ def transaction_events(frames):
 
 def build_advice(transactions, sales, reimbursements=None, first_row=2, payments=None, linked=None):
     oid = col(transactions,*ORDER,required=True); typ = col(transactions,*TYPE,required=True); amt = col(transactions,*AMOUNT,required=True)
-    gross = col(transactions,'Sale Value'); sku = col(transactions,*SKU); qty = col(transactions,'quantity','qty')
+    sku = col(transactions,*SKU); qty = col(transactions,'quantity','qty')
     detail = col(transactions,'Product Details','description','reason','transaction description')
     status = col(transactions,'Transaction Status','Payment Status')
     docs=documents(sales); claims=related_claims(reimbursements); events=related_payment_events(payments)
@@ -161,8 +161,6 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2, payments
                 doc_keys=[(kind,ref) for ref in amounts]
                 if kind=='Order': inv_no,inv_amt=refs,total
                 else: cn_no,cn_amt=refs,total
-                if gross is not None and total is not None and len(amounts)==1 and number(r[gross]) is not None and abs(abs(number(r[gross]))-total)>1:
-                    remarks.append('Review: Amazon Sale Value differs from ERP gross document value; allocation/discounts may differ'); review=True
                 if len(amounts)>1: remarks.append('Multiple ERP documents; combined reference, allocation not confirmed'); review=True
                 if qty is not None and number(r[qty]) is not None:
                     doc_qty=[m[3] for m in matches]
