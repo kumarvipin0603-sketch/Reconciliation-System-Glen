@@ -1,4 +1,4 @@
-"""Amazon Payment Advice v15.25 — actual Glen transaction workbook mapping.
+"""Amazon Payment Advice v15.27 — actual Glen transaction workbook mapping.
 One row per Amazon transaction. ERP values are document references, not allocations.
 """
 from collections import defaultdict, Counter
@@ -86,33 +86,6 @@ def documents(sales):
     return index
 
 
-def related_claims(reimbursements):
-    index = defaultdict(list)
-    if reimbursements is None or reimbursements.empty: return index
-    oid = col(reimbursements, *ORDER, required=True)
-    amt = col(reimbursements, 'Reimbursement Amount', 'amount-total', required=True)
-    reason = col(reimbursements, 'Reason')
-    for _, r in reimbursements.iterrows():
-        key, val = text(r[oid]), number(r[amt])
-        if key and val is not None and val != 0: index[key].append((val,text(field(r,reason))))
-    return index
-
-
-def related_payment_events(payments):
-    index = defaultdict(list)
-    if payments is None or payments.empty: return index
-    oid = col(payments, *ORDER); typ = col(payments, *TYPE); amt = col(payments, *AMOUNT)
-    status = col(payments,'Transaction Status'); detail = col(payments,'description','reason','Product Details')
-    if oid is None or typ is None: return index
-    for _,r in payments.iterrows():
-        key = text(r[oid]); kind = classify(r[typ],field(r,detail))
-        if not key or kind not in ('Adjustment','SAFE-T Claim','Reimbursement'): continue
-        if status is not None and norm(text(r[status])) not in ('released','settled','completed'): continue
-        index[key].append((kind,number(field(r,amt))))
-    return index
-
-
-
 PAYMENT_DOCUMENT = ('Payment Document', 'Payment Document No', 'Payment Document Number', 'Payment Doc No')
 PENDING_DOCUMENT = 'Payment Document Pending'
 DOCUMENT_GROUP = 'Payment Document Group'
@@ -167,19 +140,57 @@ def payment_document_summary(advice):
     return pd.DataFrame(groups)
 
 
-def transaction_events(frames):
-    index = defaultdict(list)
-    for channel, frame in frames.items():
-        oid = col(frame,*ORDER,required=True); typ=col(frame,*TYPE,required=True); amt=col(frame,*AMOUNT,required=True)
-        detail=col(frame,'Product Details','description','reason'); date=col(frame,'Date','date/time','Transaction Date'); doc=col(frame,*PAYMENT_DOCUMENT)
+def loss_damage_receipts(frames, payments=None, reimbursements=None):
+    """Compact order-level positive compensation, not a new settlement total."""
+    def loss_reason(v):
+        return bool(re.search(r'\b(?:lost|loss|damag\w*|missing package)\b', text(v).replace('_', ' '), re.I))
+    def valid_order(v):
+        return bool(re.fullmatch(r'\d{3}-\d{7}-\d{7}', v))
+    reasons = defaultdict(set)
+    if reimbursements is not None and not reimbursements.empty:
+        oid=col(reimbursements,*ORDER); amt=col(reimbursements,'Reimbursement Amount','amount-total'); reason=col(reimbursements,'Reason')
+        if oid is not None and amt is not None and reason is not None:
+            for _,r in reimbursements.iterrows():
+                key=text(r[oid]); value=number(r[amt]); why=text(r[reason])
+                if valid_order(key) and value is not None and value>0 and why:
+                    reasons[(key,round(value,2))].add(loss_reason(why))
+
+    def collect(frame, released_only=False):
+        found=Counter()
+        if frame is None or frame.empty: return found
+        oid=col(frame,*ORDER); typ=col(frame,*TYPE); amt=col(frame,*AMOUNT)
+        detail=col(frame,'Product Details','description','reason'); status=col(frame,'Transaction Status')
+        if any(c is None for c in (oid,typ,amt)): return found
+        if released_only and status is None: return found
         for _,r in frame.iterrows():
-            key=text(r[oid]); kind=classify(r[typ],field(r,detail)); value=number(r[amt])
-            if not re.fullmatch(r'\d{3}-\d{7}-\d{7}',key) or kind not in ('Adjustment','SAFE-T Claim','Reimbursement','Fee Refund'): continue
-            when=text(field(r,date))[:10]; note=text(field(r,detail))
-            val=f'{value:+,.2f}' if value is not None else 'amount unavailable'
-            payment_doc=payment_document_key(field(r,doc)) or PENDING_DOCUMENT
-            index[key].append(f'{channel} | {payment_doc} | {when} | {kind} {val}'+(f' | {note}' if note else ''))
-    return index
+            key=text(r[oid]); value=number(r[amt]); kind=norm(text(r[typ])); desc=text(field(r,detail)); full=kind+' '+norm(desc)
+            if not valid_order(key) or value is None or value<=0: continue
+            if released_only and norm(text(r[status])) not in ('released','settled','completed'): continue
+            if kind in ('order','orderpayment','payment','sale','shipment','ordercharge','refund','orderrefund','return','refundpayment'): continue
+            if not any(x in full for x in ('reimburse','adjust','safet','compensation')): continue
+            if any(x in full for x in ('fee','reserve','reversed','reversal','retraction','clawback','debt')): continue
+            cents=round(value,2)
+            if not (loss_reason(desc) or loss_reason(r[typ]) or reasons.get((key,cents))=={True}): continue
+            label='SAFE-T' if 'safet' in full else 'Reimb.' if 'reimburse' in full else 'Compensation'
+            found[(key,cents,label)]+=1
+        return found
+
+    # Statements and released Payments may represent the same receipt. Match
+    # overlapping order/amount occurrences one-for-one; don't add both sources.
+    statement=Counter()
+    for frame in frames.values(): statement.update(collect(frame))
+    released=collect(payments,True)
+    combined=statement.copy()
+    available=Counter()
+    for (key,value,label),count in statement.items(): available[(key,value)]+=count
+    for (key,value,label),count in sorted(released.items()):
+        matched=min(count,available[(key,value)])
+        available[(key,value)]-=matched
+        if count>matched: combined[(key,value,label)]+=count-matched
+
+    totals=defaultdict(Counter)
+    for (key,value,label),count in combined.items(): totals[key][label]+=value*count
+    return {key:' | '.join(f'{label} ₹{amount:,.2f}' for label,amount in sorted(parts.items())) for key,parts in totals.items()}
 
 
 def build_advice(transactions, sales, reimbursements=None, first_row=2, payments=None, linked=None):
@@ -187,8 +198,8 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2, payments
     sku = col(transactions,*SKU); qty = col(transactions,'quantity','qty')
     detail = col(transactions,'Product Details','description','reason','transaction description')
     status = col(transactions,'Transaction Status','Payment Status')
-    docs=documents(sales); claims=related_claims(reimbursements); events=related_payment_events(payments)
-    if linked is None: linked=transaction_events({"Current":transactions})
+    docs=documents(sales)
+    if linked is None: linked=loss_damage_receipts({"Current":transactions},payments,reimbursements)
     source=transactions.copy(); reserved={norm(c) for c in ADDED}
     source.columns=[f'Source {c}' if norm(c) in reserved else c for c in source.columns]
     rows=[]; seen=[]
@@ -234,15 +245,7 @@ def build_advice(transactions, sales, reimbursements=None, first_row=2, payments
         if status is not None and norm(text(r[status])) not in ('','released','settled','completed'):
             remarks.append('Transaction status: '+text(r[status])); review=True
         if kind in ('Order','Refund') and key in linked:
-            related.extend(linked[key])
-        if kind in ('Order','Refund') and key in claims:
-            vals=claims[key]; reasons=' | '.join(dict.fromkeys(reason for _,reason in vals if reason))
-            related.append(f'Related Reimbursement sheet (order-level reference, not additional receipt): {sum(v for v,_ in vals):,.2f}'+(f' ({reasons})' if reasons else ''))
-        if kind in ('Order','Refund') and key in events:
-            for event in dict.fromkeys(e for e,_ in events[key]):
-                vals=[v for e,v in events[key] if e==event]
-                reference=f'{sum(vals):,.2f}' if all(v is not None for v in vals) else 'amount unavailable'
-                related.append(f'Related Payments sheet {event} (reference only): {reference}')
+            related.append(linked[key])
         if not remarks: remarks.append('ERP document matched')
         rows.append([first_row+int(idx),kind,value,inv_no,inv_amt,cn_no,cn_amt,breakdown,'; '.join(related),'; '.join(remarks),review]); seen.append(doc_keys)
     counts=Counter(k for keys in seen for k in keys)
@@ -265,4 +268,4 @@ def load_advice(path,channel):
         sales=read('sales',(*ORDER,'Invoice No','Invoice Number','Document No','Gross Amount','Item Price','Line Amount','Sale/Return','Document Type',*SKU,'Product/Item No','Item No','Quantity','Qty'))
         reimb=read('reimbursement',(*ORDER,'Reimbursement Amount','amount-total','Reason'))
         payments=read('payments',(*ORDER,*TYPE,*AMOUNT,'Transaction Status','description','reason','Product Details'))
-        return build_advice(trans,sales,reimb,first,payments,transaction_events({name:pair[0] for name,pair in frames.items()}))
+        return build_advice(trans,sales,reimb,first,payments,loss_damage_receipts({name:pair[0] for name,pair in frames.items()},payments,reimb))

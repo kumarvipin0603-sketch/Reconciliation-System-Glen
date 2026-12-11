@@ -33,7 +33,7 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-APP_VERSION = "15.26-payment-document-wise-advice"
+APP_VERSION = "15.27-compact-loss-damage-claims"
 
 st.set_page_config(
     page_title="E-Commerce Reconciliation Control Tower",
@@ -6412,8 +6412,8 @@ elif workspace == "Payment Advice":
                        horizontal=True, key="payment_advice_channel")
     sheet_name = amazon_payment_advice.SHEETS[channel]
     st.caption(f"Source: {sheet_name} | ERP gross invoice/CN amounts include GST. "
-               "Related claims and repeated ERP documents are references only; "
-               "do not add them to settlement totals.")
+               "Related Claims / Adjustments shows only positive receipts identified as loss/damage compensation. "
+               "These order-level references and repeated ERP documents are not additional settlement amounts.")
     # Read-only preview of a new workbook, with no changes to the reconciliation DB.
     preview = None
     if is_admin_unlocked():
@@ -6436,12 +6436,12 @@ elif workspace == "Payment Advice":
                 st.caption(f"Latest saved source: {info[0]['filename']} | Uploaded: {info[0]['uploaded_at']}")
 
         @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
-        def _cached_amazon_advice(source_bytes, selected_channel):
+        def _cached_amazon_advice(source_bytes, selected_channel, logic_version):
             return amazon_payment_advice.with_payment_documents(
                 amazon_payment_advice.load_advice(io.BytesIO(source_bytes), selected_channel))
 
         with st.spinner("Reading transactions and matching ERP documents..."):
-            advice = _cached_amazon_advice(payload, channel)
+            advice = _cached_amazon_advice(payload, channel, APP_VERSION)
     except Exception as exc:
         st.error(f"Payment Advice cannot be generated: {exc}")
         st.info("Use the latest Amazon workbook with both Electronics-Transactions and "
@@ -6522,7 +6522,10 @@ elif workspace == "Payment Advice":
                   "Document Amount Breakdown", "Needs Review"]
     columns = preferred + [c for c in selected.columns if c not in preferred and c != group_col]
     visible = filtered[columns]
-    st.dataframe(visible, use_container_width=True, hide_index=True)
+    st.dataframe(visible, use_container_width=True, hide_index=True,
+                 column_config={"Related Claims / Adjustments": st.column_config.TextColumn(
+                     "Related Claims / Adjustments", width="medium",
+                     help="Positive loss/damage compensation only; blank if not supported by the source reason.")})
 
     def document_workbook(frame, summary_frame):
         output = io.BytesIO()
