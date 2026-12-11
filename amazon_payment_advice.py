@@ -112,17 +112,73 @@ def related_payment_events(payments):
     return index
 
 
+
+PAYMENT_DOCUMENT = ('Payment Document', 'Payment Document No', 'Payment Document Number', 'Payment Doc No')
+PENDING_DOCUMENT = 'Payment Document Pending'
+DOCUMENT_GROUP = 'Payment Document Group'
+
+
+def payment_document_key(value):
+    raw = text(value)
+    return '' if raw.casefold() in ('', '-', '--', '---', 'n/a', 'na', 'none', 'nan', 'null') else raw
+
+
+def with_payment_documents(advice):
+    """Keep original payment document values and flag unassigned rows."""
+    result = advice.copy()
+    doc = col(result, *PAYMENT_DOCUMENT)
+    if doc is None:
+        raise ValueError('Payment Document column is missing. Upload the revised Amazon workbook.')
+    result[DOCUMENT_GROUP] = result[doc].map(payment_document_key)
+    missing = result[DOCUMENT_GROUP].eq('')
+    if missing.any():
+        result.loc[missing, 'Discrepancy / Remarks'] = (
+            result.loc[missing, 'Discrepancy / Remarks'].fillna('').astype(str)
+            .map(lambda x: (x + '; ' if x else '') + 'Payment Document Pending')
+        )
+        result.loc[missing, 'Needs Review'] = True
+    return result
+
+
+def payment_document_summary(advice):
+    """Sum signed Amazon amounts once per source row, not ERP references."""
+    groups = []
+    for key, rows in advice.groupby(DOCUMENT_GROUP, sort=True, dropna=False):
+        amount = pd.to_numeric(rows['Advice Transaction Amount'], errors='coerce')
+        category = rows['Advice Transaction Category']
+        def subtotal(kinds):
+            return round(float(amount[category.isin(kinds)].sum()), 2)
+        groups.append({
+            'Payment Document': key or PENDING_DOCUMENT,
+            'Transactions': len(rows),
+            'Order Payments': subtotal(['Order']),
+            'Refunds': subtotal(['Refund']),
+            'SAFE-T Claims': subtotal(['SAFE-T Claim']),
+            'Reimbursements': subtotal(['Reimbursement']),
+            'Adjustments': subtotal(['Adjustment']),
+            'Fee Refunds': subtotal(['Fee Refund']),
+            'Reserve Movements': subtotal(['Reserve Balance']),
+            'Service Fees': subtotal(['Service Fee']),
+            'Other Transactions': subtotal(['Other']),
+            'Net Transaction Amount': round(float(amount.sum()), 2),
+            'Invalid Amount Rows': int(amount.isna().sum()),
+            'Needs Review': int(rows['Needs Review'].sum()),
+        })
+    return pd.DataFrame(groups)
+
+
 def transaction_events(frames):
     index = defaultdict(list)
     for channel, frame in frames.items():
         oid = col(frame,*ORDER,required=True); typ=col(frame,*TYPE,required=True); amt=col(frame,*AMOUNT,required=True)
-        detail=col(frame,'Product Details','description','reason'); date=col(frame,'Date','date/time','Transaction Date')
+        detail=col(frame,'Product Details','description','reason'); date=col(frame,'Date','date/time','Transaction Date'); doc=col(frame,*PAYMENT_DOCUMENT)
         for _,r in frame.iterrows():
             key=text(r[oid]); kind=classify(r[typ],field(r,detail)); value=number(r[amt])
             if not re.fullmatch(r'\d{3}-\d{7}-\d{7}',key) or kind not in ('Adjustment','SAFE-T Claim','Reimbursement','Fee Refund'): continue
             when=text(field(r,date))[:10]; note=text(field(r,detail))
             val=f'{value:+,.2f}' if value is not None else 'amount unavailable'
-            index[key].append(f'{channel} | {when} | {kind} {val}'+(f' | {note}' if note else ''))
+            payment_doc=payment_document_key(field(r,doc)) or PENDING_DOCUMENT
+            index[key].append(f'{channel} | {payment_doc} | {when} | {kind} {val}'+(f' | {note}' if note else ''))
     return index
 
 

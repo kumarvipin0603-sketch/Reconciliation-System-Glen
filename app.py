@@ -33,7 +33,7 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-APP_VERSION = "15.25-amazon-payment-advice"
+APP_VERSION = "15.26-payment-document-wise-advice"
 
 st.set_page_config(
     page_title="E-Commerce Reconciliation Control Tower",
@@ -6437,7 +6437,8 @@ elif workspace == "Payment Advice":
 
         @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
         def _cached_amazon_advice(source_bytes, selected_channel):
-            return amazon_payment_advice.load_advice(io.BytesIO(source_bytes), selected_channel)
+            return amazon_payment_advice.with_payment_documents(
+                amazon_payment_advice.load_advice(io.BytesIO(source_bytes), selected_channel))
 
         with st.spinner("Reading transactions and matching ERP documents..."):
             advice = _cached_amazon_advice(payload, channel)
@@ -6445,24 +6446,59 @@ elif workspace == "Payment Advice":
         st.error(f"Payment Advice cannot be generated: {exc}")
         st.info("Use the latest Amazon workbook with both Electronics-Transactions and "
                 "Cod-Transactions and Sales. Expected transaction headers include "
-                "Order ID, Transaction type, Total (INR).")
+                "Order ID, Transaction type, Total (INR), Payment Document.")
         st.stop()
 
     if advice.empty:
         st.info(f"No transaction rows found in {sheet_name}.")
         st.stop()
 
+    # A payment document is a settlement group, not an order ID.
+    group_col = amazon_payment_advice.DOCUMENT_GROUP
+    keys = sorted(k for k in advice[group_col].unique().tolist() if k)
+    pending_count = int(advice[group_col].eq("").sum())
+    choices = [None] + keys + ([""] if pending_count else [])
+    chosen = st.selectbox(
+        "Select Payment Document",
+        choices,
+        format_func=lambda k: "All Payment Documents" if k is None else
+            amazon_payment_advice.PENDING_DOCUMENT if k == "" else k,
+        key=f"payment_document_selection_{channel}",
+    )
+    selected = advice.copy() if chosen is None else advice[advice[group_col].eq(chosen)].copy()
+    document_label = ("All Payment Documents" if chosen is None else
+                      amazon_payment_advice.PENDING_DOCUMENT if chosen == "" else chosen)
+    summary = amazon_payment_advice.payment_document_summary(selected)
+    if pending_count:
+        st.warning(f"{pending_count:,} {channel} transactions have no Payment Document number. "
+                   "They remain available under Payment Document Pending.")
+    st.markdown("#### Payment document summary")
+    st.caption("Full selected document totals, unaffected by transaction search or discrepancy filters. "
+               "Only Amazon transaction amounts are summed, including all fees and reserve movements.")
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+    selected_amount = pd.to_numeric(selected["Advice Transaction Amount"], errors="coerce")
+    selected_cat = selected["Advice Transaction Category"]
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Transactions", f"{len(selected):,}")
+    m2.metric("Order payments", f"₹{selected_amount[selected_cat.eq('Order')].sum():,.2f}")
+    m3.metric("Refunds", f"₹{selected_amount[selected_cat.eq('Refund')].sum():,.2f}")
+    m4.metric("Claims / adjustments", f"₹{selected_amount[selected_cat.isin(['Reimbursement','Adjustment','SAFE-T Claim'])].sum():,.2f}")
+    m5.metric("Net document amount", f"₹{selected_amount.sum():,.2f}")
+    m6.metric("Needs review", f"{int(selected['Needs Review'].sum()):,}")
+    if selected_amount.isna().any():
+        st.warning("Some transaction amounts are invalid or missing. Net totals exclude those amounts.")
+    st.markdown("#### Transaction details")
     f1, f2, f3 = st.columns([2, 2, 1])
-    search = f1.text_input("Search Order ID / Settlement ID / Invoice / CN",
+    search = f1.text_input("Search Order ID / Payment Document / Invoice / CN",
                            key="payment_advice_search").strip()
     categories = sorted(advice["Advice Transaction Category"].unique().tolist())
     types = f2.multiselect("Transaction category", categories, default=categories,
                            key=f"payment_advice_types_{channel}")
     only_review = f3.checkbox("Discrepancies only", key="payment_advice_review")
-    filtered = advice[advice["Advice Transaction Category"].isin(types)].copy()
+    filtered = selected[selected["Advice Transaction Category"].isin(types)].copy()
     if search:
         wanted = {amazon_payment_advice.norm(a) for a in
-                  (*amazon_payment_advice.ORDER, "settlement id", "settlement reference",
+                  (*amazon_payment_advice.ORDER, *amazon_payment_advice.PAYMENT_DOCUMENT, "settlement id", "settlement reference",
                    "Invoice Number", "CN Number", "Document Amount Breakdown",
                    "Related Claims / Adjustments")}
         identifiers = [c for c in filtered.columns if amazon_payment_advice.norm(c) in wanted]
@@ -6473,18 +6509,10 @@ elif workspace == "Payment Advice":
     if only_review:
         filtered = filtered[filtered["Needs Review"]]
 
-    amount = pd.to_numeric(filtered["Advice Transaction Amount"], errors="coerce")
-    cat = filtered["Advice Transaction Category"]
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Transactions", f"{len(filtered):,}")
-    c2.metric("Order payments", f"₹{amount[cat.eq('Order')].sum():,.2f}")
-    c3.metric("Refunds", f"₹{amount[cat.eq('Refund')].sum():,.2f}")
-    c4.metric("Claims / adjustments", f"₹{amount[cat.isin(['Reimbursement','Adjustment','SAFE-T Claim'])].sum():,.2f}")
-    c5.metric("Net transactions", f"₹{amount.sum():,.2f}")
-    c6.metric("Needs review", f"{int(filtered['Needs Review'].sum()):,}")
-
+    st.caption(f"Showing {len(filtered):,} of {len(selected):,} transactions in {document_label}. "
+               "The download includes every transaction in the selected document, regardless of filters.")
     preferred = []
-    for a in (("Date", "date/time", "Transaction Date"), amazon_payment_advice.ORDER,
+    for a in (amazon_payment_advice.PAYMENT_DOCUMENT, ("Date", "date/time", "Transaction Date"), amazon_payment_advice.ORDER,
               amazon_payment_advice.TYPE, amazon_payment_advice.AMOUNT, ("Sale Value",)):
         c = amazon_payment_advice.col(filtered, *a)
         if c is not None and c not in preferred:
@@ -6492,12 +6520,25 @@ elif workspace == "Payment Advice":
     preferred += ["Invoice Number", "Invoice Amount", "CN Number", "CN Amount",
                   "Related Claims / Adjustments", "Discrepancy / Remarks",
                   "Document Amount Breakdown", "Needs Review"]
-    visible = filtered[preferred + [c for c in filtered.columns if c not in preferred]]
+    columns = preferred + [c for c in selected.columns if c not in preferred and c != group_col]
+    visible = filtered[columns]
     st.dataframe(visible, use_container_width=True, hide_index=True)
+
+    def document_workbook(frame, summary_frame):
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            summary_frame.to_excel(writer, index=False, sheet_name="Payment Document Summary")
+            frame.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+            for sheet in writer.book.worksheets:
+                sheet.freeze_panes = "A2"
+                sheet.auto_filter.ref = sheet.dimensions
+        return output.getvalue()
+
+    safe_doc = re.sub(r"[^A-Za-z0-9_-]+", "_", document_label)
     st.download_button(
-        f"Download {channel} Payment Advice",
-        workbook_bytes(visible, main_name=sheet_name),
-        file_name=f"Amazon_{channel}_Payment_Advice_{date.today().isoformat()}.xlsx",
+        f"Download {channel} Payment Advice — {document_label}",
+        document_workbook(selected[columns], summary),
+        file_name=f"Amazon_{channel}_Payment_Advice_{safe_doc}_{date.today().isoformat()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
