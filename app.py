@@ -33,7 +33,7 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-APP_VERSION = "15.24-amazon-payment-advice"
+APP_VERSION = "15.25-amazon-payment-advice"
 
 st.set_page_config(
     page_title="E-Commerce Reconciliation Control Tower",
@@ -6411,33 +6411,41 @@ elif workspace == "Payment Advice":
     channel = st.radio("Transaction type", ["Electronics", "COD"],
                        horizontal=True, key="payment_advice_channel")
     sheet_name = amazon_payment_advice.SHEETS[channel]
-    st.caption(f"Source: {sheet_name} | ERP document references from Sales. "
-               "Amounts from Amazon are signed transaction values. Invoice/CN values "
-               "are ERP references and must not be added across repeated transaction rows.")
-    if not has_saved_source("Amazon"):
-        st.info("Upload the complete Amazon workbook with both transaction sheets "
-                "using Run & Save Reconciliation on the main dashboard.")
+    st.caption(f"Source: {sheet_name} | ERP gross invoice/CN amounts include GST. "
+               "Related claims and repeated ERP documents are references only; "
+               "do not add them to settlement totals.")
+    # Read-only preview of a new workbook, with no changes to the reconciliation DB.
+    preview = None
+    if is_admin_unlocked():
+        preview = st.file_uploader("Optional: preview latest Amazon workbook without changing reconciliation data",
+                                   type=["xlsx", "xlsm"], key="payment_advice_preview")
+    if preview is None and not has_saved_source("Amazon"):
+        st.info("Upload the complete Amazon workbook on the main dashboard, or use the read-only preview above (Admin).")
         st.stop()
     try:
-        info = source_workbook_info("Amazon")
-        path = saved_source_path("Amazon")
-        if not path.exists():
-            raise ValueError("Saved Amazon source workbook is unavailable.")
-        if info:
-            st.caption(f"Latest saved source: {info[0]['filename']} | Uploaded: {info[0]['uploaded_at']}")
+        if preview is not None:
+            payload = preview.getvalue()
+            st.caption(f"Preview source: {preview.name} (not saved to reconciliation database)")
+        else:
+            info = source_workbook_info("Amazon")
+            path = saved_source_path("Amazon")
+            if not path.exists():
+                raise ValueError("Saved Amazon source workbook is unavailable.")
+            payload = path.read_bytes()
+            if info:
+                st.caption(f"Latest saved source: {info[0]['filename']} | Uploaded: {info[0]['uploaded_at']}")
 
         @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
-        def _cached_amazon_advice(source_path, version, selected_channel):
-            return amazon_payment_advice.load_advice(source_path, selected_channel)
+        def _cached_amazon_advice(source_bytes, selected_channel):
+            return amazon_payment_advice.load_advice(io.BytesIO(source_bytes), selected_channel)
 
-        # Hash (or local file timestamp) invalidates cached advice after new uploads.
-        version = info[0]["sha256"] if info else str(path.stat().st_mtime_ns)
         with st.spinner("Reading transactions and matching ERP documents..."):
-            advice = _cached_amazon_advice(str(path), version, channel)
+            advice = _cached_amazon_advice(payload, channel)
     except Exception as exc:
         st.error(f"Payment Advice cannot be generated: {exc}")
-        st.info("Check the latest Amazon workbook contains Electronics-Transactions, "
-                "Cod-Transactions and Sales with the correct column headers.")
+        st.info("Use the latest Amazon workbook with both Electronics-Transactions and "
+                "Cod-Transactions and Sales. Expected transaction headers include "
+                "Order ID, Transaction type, Total (INR).")
         st.stop()
 
     if advice.empty:
@@ -6453,10 +6461,10 @@ elif workspace == "Payment Advice":
     only_review = f3.checkbox("Discrepancies only", key="payment_advice_review")
     filtered = advice[advice["Advice Transaction Category"].isin(types)].copy()
     if search:
-        # Search only relevant identifier columns; keep literal matching.
         wanted = {amazon_payment_advice.norm(a) for a in
                   (*amazon_payment_advice.ORDER, "settlement id", "settlement reference",
-                   "Invoice Number", "CN Number", "Document Amount Breakdown")}
+                   "Invoice Number", "CN Number", "Document Amount Breakdown",
+                   "Related Claims / Adjustments")}
         identifiers = [c for c in filtered.columns if amazon_payment_advice.norm(c) in wanted]
         mask = pd.Series(False, index=filtered.index)
         for c in identifiers:
@@ -6467,21 +6475,23 @@ elif workspace == "Payment Advice":
 
     amount = pd.to_numeric(filtered["Advice Transaction Amount"], errors="coerce")
     cat = filtered["Advice Transaction Category"]
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Transactions", f"{len(filtered):,}")
-    c2.metric("Order transactions", f"₹{amount[cat.eq('Order')].sum():,.2f}")
-    c3.metric("Refund transactions", f"₹{amount[cat.eq('Refund')].sum():,.2f}")
+    c2.metric("Order payments", f"₹{amount[cat.eq('Order')].sum():,.2f}")
+    c3.metric("Refunds", f"₹{amount[cat.eq('Refund')].sum():,.2f}")
     c4.metric("Claims / adjustments", f"₹{amount[cat.isin(['Reimbursement','Adjustment','SAFE-T Claim'])].sum():,.2f}")
-    c5.metric("Needs review", f"{int(filtered['Needs Review'].sum()):,}")
+    c5.metric("Net transactions", f"₹{amount.sum():,.2f}")
+    c6.metric("Needs review", f"{int(filtered['Needs Review'].sum()):,}")
 
-    # Keep reference fields visible together, then retain every source column.
-    preferred = ["Advice Source Row"]
-    for a in (amazon_payment_advice.ORDER, ("date/time", "transaction date",
-              "transaction release date"), ("settlement id", "settlement reference")):
+    preferred = []
+    for a in (("Date", "date/time", "Transaction Date"), amazon_payment_advice.ORDER,
+              amazon_payment_advice.TYPE, amazon_payment_advice.AMOUNT, ("Sale Value",)):
         c = amazon_payment_advice.col(filtered, *a)
         if c is not None and c not in preferred:
             preferred.append(c)
-    preferred += [c for c in amazon_payment_advice.ADDED if c not in preferred]
+    preferred += ["Invoice Number", "Invoice Amount", "CN Number", "CN Amount",
+                  "Related Claims / Adjustments", "Discrepancy / Remarks",
+                  "Document Amount Breakdown", "Needs Review"]
     visible = filtered[preferred + [c for c in filtered.columns if c not in preferred]]
     st.dataframe(visible, use_container_width=True, hide_index=True)
     st.download_button(
